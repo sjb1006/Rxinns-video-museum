@@ -1,0 +1,147 @@
+name: Split Repository Archive (Release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      volume_size_mb:
+        description: "分卷大小（MB，Release 单文件上限 2GB，请 <= 2000，推荐 1900）"
+        required: true
+        default: "1900"
+      compression_level:
+        description: "7z 压缩级别 (0-9)"
+        required: true
+        default: "5"
+      include_git:
+        description: "是否包含 .git 目录"
+        type: boolean
+        default: false
+      tag:
+        description: "Release tag 名称（留空则自动用 archive-<run_number>）"
+        required: false
+        default: ""
+      draft:
+        description: "创建为 Draft Release（上传完成后手动发布）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. 清理磁盘
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android \
+                      /opt/ghc /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost 2>/dev/null || true
+          sudo docker image prune -af 2>/dev/null || true
+          df -h /
+
+      # 2. 检出（按 include_git 决定浅/完整克隆）
+      - name: Checkout (shallow)
+        if: ${{ inputs.include_git != true }}
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Checkout (full history)
+        if: ${{ inputs.include_git == true }}
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      # 3. 安装 7-Zip
+      - name: Install p7zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full
+
+      # 4. 校验分卷大小（防止超 2GB 上传失败）
+      - name: Validate volume size
+        run: |
+          if [ "$VOL_SIZE" -gt 2000 ]; then
+            echo "::error::volume_size_mb=${VOL_SIZE} 超过 Release 单文件 2GB 上限，请改为 <= 2000（推荐 1900）"
+            exit 1
+          fi
+        env:
+          VOL_SIZE: ${{ inputs.volume_size_mb }}
+
+      # 5. 分卷压缩
+      - name: Create split archive
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/archive"
+          mkdir -p "$OUT_DIR"
+
+          EXCLUDE=()
+          if [ "$INCLUDE_GIT" != "true" ]; then
+            EXCLUDE+=("-xr!.git")
+          fi
+
+          7z a -t7z \
+            "-v${VOL_SIZE}m" \
+            "-mx=${COMP_LEVEL}" \
+            "${EXCLUDE[@]}" \
+            "$OUT_DIR/repo.7z" \
+            .
+
+          echo "=== 分卷列表 ==="
+          ls -lh "$OUT_DIR"
+          du -sh "$OUT_DIR"
+        env:
+          VOL_SIZE: ${{ inputs.volume_size_mb }}
+          COMP_LEVEL: ${{ inputs.compression_level }}
+          INCLUDE_GIT: ${{ inputs.include_git }}
+
+      # 6. 创建 Release 并上传所有分卷
+      - name: Create release & upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="archive-${{ github.run_number }}"
+          fi
+
+          OUT_DIR="$RUNNER_TEMP/archive"
+
+          # 若 Release 已存在则复用，否则新建
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release '$TAG' 已存在，复用"
+          else
+            DRAFT_FLAG=""
+            [ "${{ inputs.draft }}" = "true" ] && DRAFT_FLAG="--draft"
+            gh release create "$TAG" \
+              --title "Repository Archive ${TAG}" \
+              --notes "自动生成的仓库分卷压缩包（每卷 ${VOL_SIZE} MB，含 ${COUNT} 个分卷）。解压：\`7z x repo.7z.001\`" \
+              $DRAFT_FLAG
+          fi
+
+          # 逐个上传（--clobber 允许覆盖同名附件，方便重跑）
+          gh release upload "$TAG" "$OUT_DIR"/* --clobber
+        env:
+          VOL_SIZE: ${{ inputs.volume_size_mb }}
+          COUNT: ${{ steps.create.outputs.count }}
+
+      # 7. 汇总到 Job Summary
+      - name: Summary
+        run: |
+          TAG="${{ inputs.tag }}"
+          [ -z "$TAG" ] && TAG="archive-${{ github.run_number }}"
+          {
+            echo "### ✅ 分卷压缩完成"
+            echo ""
+            echo "- **Release**: [$TAG](${{ github.server_url }}/${{ github.repository }}/releases/tag/$TAG)"
+            echo "- **分卷大小**: ${{ inputs.volume_size_mb }} MB"
+            echo "- **压缩级别**: ${{ inputs.compression_level }}"
+            echo "- **包含 .git**: ${{ inputs.include_git }}"
+            echo "- **状态**: ${{ inputs.draft == true && 'Draft（需手动发布）' || '已发布' }}"
+          } >> $GITHUB_STEP_SUMMARY
