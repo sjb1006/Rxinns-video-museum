@@ -103,6 +103,7 @@ jobs:
       - name: Create release & upload assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VOL_SIZE: ${{ inputs.volume_size_mb }}
         run: |
           set -euo pipefail
 
@@ -112,6 +113,8 @@ jobs:
           fi
 
           OUT_DIR="$RUNNER_TEMP/archive"
+          COUNT=$(ls -1 "$OUT_DIR" | wc -l)
+          echo "分卷数量: ${COUNT}"
 
           # 若 Release 已存在则复用，否则新建
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -127,9 +130,6 @@ jobs:
 
           # 逐个上传（--clobber 允许覆盖同名附件，方便重跑）
           gh release upload "$TAG" "$OUT_DIR"/* --clobber
-        env:
-          VOL_SIZE: ${{ inputs.volume_size_mb }}
-          COUNT: ${{ steps.create.outputs.count }}
 
       # 7. 汇总到 Job Summary
       - name: Summary
