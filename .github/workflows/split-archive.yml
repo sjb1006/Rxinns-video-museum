@@ -1,0 +1,113 @@
+name: Split Repository Archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      volume_size_mb:
+        description: "分卷大小（单位 MB）"
+        required: true
+        default: "4096"
+      compression_level:
+        description: "7z 压缩级别 (0-9，越大越慢越小)"
+        required: true
+        default: "5"
+      include_git:
+        description: "是否包含 .git 目录（完整历史）"
+        type: boolean
+        default: false
+      retention_days:
+        description: "artifact 保留天数 (1-90)"
+        required: true
+        default: "7"
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. 清理 runner 磁盘空间（大仓库很重要）
+      - name: Free disk space
+        run: |
+          echo "=== Before ==="
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android \
+                      /opt/ghc /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost 2>/dev/null || true
+          sudo docker image prune -af 2>/dev/null || true
+          echo "=== After ==="
+          df -h /
+
+      # 2. 检出仓库（按 include_git 决定浅/完整克隆）
+      - name: Checkout (shallow, 不含完整历史)
+        if: ${{ inputs.include_git != true }}
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Checkout (full history)
+        if: ${{ inputs.include_git == true }}
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      # 3. 安装 7-Zip
+      - name: Install p7zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full
+
+      # 4. 分卷压缩
+      - name: Create split archive
+        id: create
+        run: |
+          set -euo pipefail
+
+          VOL="${VOL_SIZE}m"
+          OUT_DIR="$RUNNER_TEMP/archive"
+          mkdir -p "$OUT_DIR"
+
+          # 排除 .git（除非用户显式要求包含）
+          EXCLUDE=()
+          if [ "$INCLUDE_GIT" != "true" ]; then
+            EXCLUDE+=("-xr!.git")
+          fi
+
+          # 注意：-v 使用 7z 的二进制单位（MiB），4096m = 4 GiB
+          7z a \
+            -t7z \
+            "-v${VOL}" \
+            "-mx=${COMP_LEVEL}" \
+            "${EXCLUDE[@]}" \
+            "$OUT_DIR/repo.7z" \
+            .
+
+          echo "=== 生成的分卷文件 ==="
+          ls -lh "$OUT_DIR"
+          echo "=== 总大小 ==="
+          du -sh "$OUT_DIR"
+        env:
+          VOL_SIZE: ${{ inputs.volume_size_mb }}
+          COMP_LEVEL: ${{ inputs.compression_level }}
+          INCLUDE_GIT: ${{ inputs.include_git }}
+
+      # 5. 检查总大小（artifact 单次上传上限约 10GB）
+      - name: Check total size
+        run: |
+          TOTAL_BYTES=$(du -sb "$RUNNER_TEMP/archive" | awk '{print $1}')
+          TOTAL_GB=$(awk -v b="$TOTAL_BYTES" 'BEGIN{printf "%.2f", b/1024/1024/1024}')
+          echo "Total archive size: ${TOTAL_GB} GB"
+          if [ "$(awk -v b="$TOTAL_BYTES" 'BEGIN{print (b > 9.5*1024*1024*1024)?1:0}')" -eq 1 ]; then
+            echo "::warning::压缩包总大小 ${TOTAL_GB} GB 超过单 artifact 建议上限(10GB)，上传可能失败。请考虑手动拆分上传。"
+          fi
+
+      # 6. 上传为 artifact（不二次压缩，因为 7z 已压缩）
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: repo-split-archive
+          path: ${{ runner.temp }}/archive/*
+          compression-level: 0
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: error
