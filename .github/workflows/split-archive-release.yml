@@ -74,15 +74,27 @@ jobs:
 
       # 5. 分卷压缩
       - name: Create split archive
+        env:
+          VOL_SIZE: ${{ inputs.volume_size_mb }}
+          COMP_LEVEL: ${{ inputs.compression_level }}
+          INCLUDE_GIT: ${{ inputs.include_git }}
         run: |
           set -euo pipefail
           OUT_DIR="$RUNNER_TEMP/archive"
           mkdir -p "$OUT_DIR"
 
-          EXCLUDE=()
+          # 始终排除的目录
+          EXCLUDE=(
+            "-xr!.github"
+            "-xr!page"
+          )
+
+          # 按需排除 .git
           if [ "$INCLUDE_GIT" != "true" ]; then
             EXCLUDE+=("-xr!.git")
           fi
+
+          echo "排除规则: ${EXCLUDE[*]}"
 
           7z a -t7z \
             "-v${VOL_SIZE}m" \
@@ -94,11 +106,6 @@ jobs:
           echo "=== 分卷列表 ==="
           ls -lh "$OUT_DIR"
           du -sh "$OUT_DIR"
-        env:
-          VOL_SIZE: ${{ inputs.volume_size_mb }}
-          COMP_LEVEL: ${{ inputs.compression_level }}
-          INCLUDE_GIT: ${{ inputs.include_git }}
-
       # 6. 创建 Release 并上传所有分卷
       - name: Create release & upload assets
         env:
